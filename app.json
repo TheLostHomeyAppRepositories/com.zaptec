@@ -1,7 +1,7 @@
 {
   "_comment": "This file is generated. Please edit .homeycompose/app.json instead.",
   "id": "com.zaptec",
-  "version": "1.10.1",
+  "version": "1.10.2",
   "compatibility": ">=12.4.7",
   "sdk": 3,
   "brandColor": "#19312F",
@@ -34,7 +34,7 @@
   "contributors": {
     "developers": [
       {
-        "name": "Philip Østli"
+        "name": "Stefan Witkamp"
       }
     ]
   },
@@ -2052,7 +2052,6 @@
       ],
       "class": "evcharger",
       "energy": {
-        "cumulative": true,
         "evCharger": true,
         "meterPowerImportedCapability": "meter_power.signed_meter_value"
       },
@@ -2317,7 +2316,6 @@
       ],
       "class": "evcharger",
       "energy": {
-        "cumulative": true,
         "evCharger": true,
         "meterPowerImportedCapability": "meter_power.signed_meter_value"
       },
@@ -2582,7 +2580,6 @@
       ],
       "class": "evcharger",
       "energy": {
-        "cumulative": true,
         "evCharger": true,
         "meterPowerImportedCapability": "meter_power.signed_meter_value"
       },
@@ -2860,7 +2857,6 @@
       ],
       "class": "evcharger",
       "energy": {
-        "cumulative": true,
         "evCharger": true,
         "meterPowerImportedCapability": "meter_power.signed_meter_value"
       },
@@ -3134,7 +3130,11 @@
       "settings": [],
       "devices": {
         "type": "app",
-        "singular": true
+        "singular": true,
+        "filter": {
+          "class": "evcharger",
+          "capabilities": "cable_permanent_lock"
+        }
       },
       "api": {
         "getChargerState": {
