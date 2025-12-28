@@ -338,13 +338,14 @@ export class ZaptecApi {
         grant_type: 'password',
         username,
         password,
+        scope: 'offline_access',
       }),
     );
 
     if (response.statusCode === 200) {
-      if (data.token_type !== 'Bearer') {
+      if (data.token_type.toLowerCase() !== 'bearer') {
         throw new Error(
-          `Invalid token type received ${data.token_type}, expected ${data.token_type}`,
+          `Invalid token type received ${data.token_type}, expected Bearer`,
         );
       }
 
