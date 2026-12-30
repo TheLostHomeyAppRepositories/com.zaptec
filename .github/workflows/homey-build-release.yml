@@ -16,28 +16,33 @@ on:
         description: Changelog
         required: true
 
+# Needed in order to push the version commit and create a release
+permissions:
+  contents: write
+
 jobs:
   main:
     name: Build Homey release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Update app version
-        uses: athombv/github-action-homey-app-version@master
+        uses: athombv/github-action-homey-app-version@3342f092b437550e78074797b52fac6467a456e1 # v2
         id: update_app_version
         with:
           version: ${{ inputs.version }}
           changelog: ${{ inputs.changelog }}
 
       - name: Commit and push generated version
-        uses: stefanzweifel/git-auto-commit-action@v5
+        uses: stefanzweifel/git-auto-commit-action@v7
         with:
           commit_message: Update Homey App Version to v${{ steps.update_app_version.outputs.version }}
+          tag_name: v${{ steps.update_app_version.outputs.version }}
           tagging_message: v${{ steps.update_app_version.outputs.version }}
 
       - name: Publish app
-        uses: athombv/github-action-homey-app-publish@master
+        uses: athombv/github-action-homey-app-publish@0642b483f1eb66fbceb0c91b73df35d45fd2f3db # v1, master on 2024-08-15
         id: publish
         with:
           personal_access_token: ${{ secrets.HOMEY_PAT }}
@@ -47,7 +52,7 @@ jobs:
           echo "App release to be managed at ${{ steps.publish.outputs.url }}" >> $GITHUB_STEP_SUMMARY
           
       - name: Generate Github Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body: ${{ inputs.changelog }}
           generate_release_notes: true

@@ -88,7 +88,28 @@ function errToStr(code: number) {
 }
 
 export class ApiError extends Error {
-  constructor(code: number, details?: string | null) {
+  constructor(
+    public readonly code: number,
+    details?: string | null,
+  ) {
     super(`${errToStr(code)} ${details ? ': ' : ''} ${details}`);
+  }
+}
+
+/**
+ * The token endpoint rejected the username or password.
+ */
+export class InvalidCredentialsError extends Error {
+  constructor() {
+    super('Username or password is invalid');
+  }
+}
+
+/**
+ * No credentials are stored for the account, so we can't log in.
+ */
+export class MissingCredentialsError extends Error {
+  constructor() {
+    super('No credentials stored for this account');
   }
 }

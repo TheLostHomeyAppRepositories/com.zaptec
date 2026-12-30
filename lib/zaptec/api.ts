@@ -1,7 +1,15 @@
 import http from 'http';
 import https from 'https';
 import querystring from 'querystring';
-import { ApiError } from './error';
+import { ApiError, InvalidCredentialsError, MissingCredentialsError } from './error';
+import {
+  RateLimiter,
+  apiLimiterFor,
+  backoffWithJitter,
+  parseRetryAfter,
+  sleep,
+  tokenEndpointLimiter,
+} from './ratelimit';
 import { Command, DeviceType, InstallationType, UserRole, Feature, MODEL_PREFIX_MAP } from './enums';
 import {
   ChargePriority,
@@ -16,7 +24,8 @@ import {
   SessionEndData,
   TokenResponse,
   ZapChargerViewModel,
-  SessionListModel,
+  ArchivedSession,
+  ArchivedSessionsPage,
 } from './models';
 
 // Configure global https agent with proper maxSockets
@@ -52,11 +61,7 @@ export interface Response<T> {
  * @param {[string]} data - Any data to write as the body of the request.
  * @returns {Response<string>} A response object with the response body and HTTP message object.
  */
-async function request(
-  path: string,
-  options: http.RequestOptions,
-  data?: string,
-): Promise<Response<string>> {
+async function request(path: string, options: http.RequestOptions, data?: string): Promise<Response<string>> {
   return new Promise<Response<string>>((resolve, reject) => {
     const req = https.request(
       `https://api.zaptec.com${path}`,
@@ -88,12 +93,27 @@ async function request(
 }
 
 /**
- * Perform a HTTP request against the Zaptec API and handle 429 responses with backoff
+ * Read the code and message of a failed request.
  *
- * This is a convenience function to promisify the HTTP API, alongside sane defaults.
+ * The Homey runtime hands network errors over serialized as
+ * { $__type: 'Error', data: { code, message } } rather than as an Error.
+ */
+export function networkErrorDetails(error: any): { code?: string; message?: string } {
+  const { code, message } = error?.data ?? error ?? {};
+  return { code, message };
+}
+
+/**
+ * Perform a HTTP request against the Zaptec API, respecting rate limits and
+ * retrying on 429 responses and transient errors.
+ *
+ * Every attempt waits for a token from the given limiter. On 429 the whole
+ * limiter is paused, so every device sharing it backs off together rather
+ * than each one retrying into the limit on its own.
  *
  * Assumes a 15s timeout is wanted.
  *
+ * @param {RateLimiter} limiter - Limiter shared by all requests counted against the same limit.
  * @param {string} path - URL path to endpoint
  * @param {[http.RequestOptions]} options - Generic Node HTTP options to pass with request
  * @param {[string]} data - Any data to write as the body of the request.
@@ -101,6 +121,7 @@ async function request(
  * @returns {Response<string>} A response object with the response body and HTTP message object.
  */
 async function requestWithBackoff(
+  limiter: RateLimiter,
   path: string,
   options: https.RequestOptions,
   data?: string,
@@ -110,20 +131,15 @@ async function requestWithBackoff(
   let backoff = 500;
   let lastError: Error | null = null;
 
-  const delay = (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-      setTimeout(() => resolve(), ms);
-    });
-
   while (retries < maxRetries) {
     try {
+      await limiter.acquire();
       const response = await request(path, options, data);
 
       // Handle nginx errors (500, 502, 503, 504)
       const statusCode = response.response.statusCode || 0;
       if ([500, 502, 503, 504].includes(statusCode) && response.data.includes('nginx')) {
-        await delay(backoff);
-        backoff *= 2;
+        await sleep(backoffWithJitter(retries, backoff));
         retries += 1;
         continue;
       }
@@ -131,56 +147,64 @@ async function requestWithBackoff(
       // If not a 429 response, return immediately
       if (response.response.statusCode !== 429) return response;
 
-      // If retry after header is set, use that value
-      const retryAfter = response.response.headers['retry-after'];
-      if (retryAfter !== undefined && retryAfter) {
-        const retryAfterSeconds = Number(retryAfter);
-        if (!Number.isNaN(retryAfterSeconds)) backoff = retryAfterSeconds * 1000;
-      }
-
-      // Wait and increase backoff time
-      await delay(backoff);
-      backoff *= 2; // Exponential backoff
+      // Respect Retry-After, but keep growing the delay if we keep hitting the
+      // limit. Pausing the limiter holds back every request sharing it, and
+      // this request waits for the pause when acquiring its next token.
+      const retryAfter = parseRetryAfter(response.response.headers['retry-after']);
+      limiter.pause(Math.max(retryAfter ?? 1000, backoffWithJitter(retries, 1000)));
+      lastError = new Error('Rate limited by the Zaptec API');
       retries += 1;
     } catch (error: any) {
-      lastError = error;
-      
+      const { code, message } = networkErrorDetails(error);
+      lastError = new Error(message, { cause: error });
+
       // If it's a network error, database availability error, or TLS error, retry
-      if (error.code && [
-          'ECONNREFUSED', 
-          'ETIMEDOUT', 
-          'ECONNRESET', 
-          'ENETUNREACH',
-          'EPROTO',           // TLS protocol error
-          'ECONNABORTED',     // Connection was aborted
-          'ERR_SSL_WRONG_VERSION_NUMBER', // TLS version mismatch
-          'DEPTH_ZERO_SELF_SIGNED_CERT',  // Self-signed certificate
-          'EAI_AGAIN'         // DNS lookup timed out
-        ].includes(error.code) ||
-        error.message?.includes('availability replica config/state change') ||
-        error.message?.includes('before secure TLS connection was established') ||
-        error.message?.includes('Request timed out')) {
-        
+      if (
+        (code
+          && [
+            'ECONNREFUSED',
+            'ETIMEDOUT',
+            'ECONNRESET',
+            'ENETUNREACH',
+            'EPROTO', // TLS protocol error
+            'ECONNABORTED', // Connection was aborted
+            'ERR_SSL_WRONG_VERSION_NUMBER', // TLS version mismatch
+            'DEPTH_ZERO_SELF_SIGNED_CERT', // Self-signed certificate
+            'EAI_AGAIN', // DNS lookup timed out
+            'ENOTFOUND', // DNS lookup failed, seen briefly on Homey
+          ].includes(code))
+        || message?.includes('availability replica config/state change')
+        || message?.includes('before secure TLS connection was established')
+        || message?.includes('Request timed out')
+      ) {
         // For timeouts, connection resets, and DNS errors, use longer backoff
-        if (error.message?.includes('Request timed out') || error.code === 'ECONNRESET' || error.code === 'EAI_AGAIN') {
+        if (
+          message?.includes('Request timed out')
+          || code === 'ECONNRESET'
+          || code === 'EAI_AGAIN'
+          || code === 'ENOTFOUND'
+        ) {
           backoff = Math.max(backoff, 2000); // Minimum 2 sekunder for disse feilene
         }
-        
-        await delay(backoff);
-        backoff *= 2;
+
+        await sleep(backoffWithJitter(retries, backoff));
         retries += 1;
         continue;
       }
-      
+
       // If it's not a retryable error, throw immediately
-      throw new Error(`Network error while communicating with charger: ${error.message}`);
+      throw new Error(`Network error while communicating with charger: ${message}`, {
+        cause: error,
+      });
     }
   }
 
   // If we get here, we've exceeded max retries
   const baseMsg = `Could not reach charger after ${maxRetries} attempts`;
   const errorDetail = lastError ? `: ${lastError.message}` : '';
-  throw new Error(`${baseMsg}${errorDetail}. Please check your internet connection and try again.`);
+  throw new Error(`${baseMsg}${errorDetail}. Please check your internet connection and try again.`, {
+    cause: lastError?.cause,
+  });
 }
 
 /**
@@ -190,42 +214,102 @@ export class ZaptecApi {
   private version: string;
   protected bearerToken?: string;
   private homey: any;
+  private account = '';
+  private credentials?: { username: string; password: string };
+  private tokenExpiresAt = 0;
+  private login?: Promise<number>;
+  private rejectedLogin?: InvalidCredentialsError;
 
   constructor(version: string, homey: any) {
     this.version = version;
     this.homey = homey;
   }
 
-  protected async get<T>(
+  protected async get<T>(path: string, options: http.RequestOptions): Promise<Response<T>> {
+    return this.send<T>('GET', path, undefined, options);
+  }
+
+  protected async post<T>(path: string, data?: string | object, options?: http.RequestOptions): Promise<Response<T>> {
+    return this.send<T>('POST', path, data, options);
+  }
+
+  protected async put<T>(path: string, data?: string | object, options?: http.RequestOptions): Promise<Response<T>> {
+    return this.send<T>('PUT', path, data, options);
+  }
+
+  /**
+   * Store the credentials used to log in when a request needs a token.
+   *
+   * Setting them again lets a rejected login be tried once more, as Zaptec
+   * can reject a correct password for a while.
+   */
+  public setCredentials(username: string, password: string) {
+    this.rejectedLogin = undefined;
+    if (this.credentials?.username === username && this.credentials?.password === password) return;
+    this.credentials = { username, password };
+    this.bearerToken = undefined;
+  }
+
+  /**
+   * Make sure we hold a token which isn't about to expire.
+   *
+   * Concurrent callers share a single login. Once the credentials are
+   * rejected we stop trying until new ones are set, so a wrong password
+   * doesn't keep the shared token endpoint busy.
+   */
+  private async ensureToken() {
+    if (this.credentials === undefined) {
+      // Pairing logs in directly with authenticate() instead
+      if (this.bearerToken !== undefined) return;
+      throw new MissingCredentialsError();
+    }
+    if (this.rejectedLogin !== undefined) throw this.rejectedLogin;
+    if (this.bearerToken !== undefined && Date.now() < this.tokenExpiresAt - 60_000) return;
+
+    const { username, password } = this.credentials;
+    this.login ??= this.authenticate(username, password)
+      .catch((e) => {
+        if (e instanceof InvalidCredentialsError) this.rejectedLogin = e;
+        throw e;
+      })
+      .finally(() => {
+        this.login = undefined;
+      });
+    await this.login;
+  }
+
+  /**
+   * Send a request and decode the JSON response.
+   *
+   * Objects are sent as JSON, strings as form data. Logs in first when we have
+   * credentials, and once more if the token is rejected.
+   */
+  private async send<T>(
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
-    options: http.RequestOptions,
+    data?: string | object,
+    options?: http.RequestOptions,
   ): Promise<Response<T>> {
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
-      'User-Agent': this.getUserAgent(),
-    };
+    const isLogin = path.startsWith('/oauth/token');
+    if (!isLogin) await this.ensureToken();
 
-    if (this.bearerToken !== undefined)
-      headers.Authorization = `Bearer ${this.bearerToken}`;
-
-    const response = await requestWithBackoff(path, {
-      method: 'GET',
-      headers,
-      ...options,
-    });
+    let response = await this.sendOnce(method, path, data, options);
+    if (response.response.statusCode === 401 && !isLogin && this.credentials !== undefined) {
+      this.bearerToken = undefined;
+      await this.ensureToken();
+      response = await this.sendOnce(method, path, data, options);
+    }
 
     let responseData;
     try {
-      responseData =
-        response.data.length > 0 ? JSON.parse(response.data) : response.data;
-    } catch (e) {
+      responseData = response.data.length > 0 ? JSON.parse(response.data) : response.data;
+    } catch {
       throw new Error(`Failed to parse response: ${response.data}`);
     }
 
     if (response.response.statusCode === 500) {
       // Service returned error, decode the error code
-      if ('Code' in responseData)
-        throw new ApiError(responseData.Code, responseData.Details);
+      if ('Code' in responseData) throw new ApiError(responseData.Code, responseData.Details);
     }
 
     return {
@@ -234,104 +318,44 @@ export class ZaptecApi {
     };
   }
 
-  protected async post<T>(
+  private async sendOnce(
+    method: 'GET' | 'POST' | 'PUT',
     path: string,
     data?: string | object,
     options?: http.RequestOptions,
-  ): Promise<Response<T>> {
+  ): Promise<Response<string>> {
     const headers: Record<string, string> = {
-      'Content-Type':
-        typeof data === 'object'
-          ? 'application/json'
-          : 'application/x-www-form-urlencoded',
       Accept: 'application/json',
       'User-Agent': this.getUserAgent(),
     };
 
-    if (this.bearerToken !== undefined)
-      headers.Authorization = `Bearer ${this.bearerToken}`;
+    if (method !== 'GET') {
+      headers['Content-Type'] = typeof data === 'object' ? 'application/json' : 'application/x-www-form-urlencoded';
+    }
 
-    const response = await requestWithBackoff(
+    if (this.bearerToken !== undefined) headers.Authorization = `Bearer ${this.bearerToken}`;
+
+    return requestWithBackoff(
+      this.limiterFor(path),
       path,
       {
-        method: 'POST',
+        method,
         headers,
         ...options,
       },
       typeof data === 'object' ? JSON.stringify(data) : data,
     );
-
-    let responseData;
-    try {
-      responseData =
-        response.data.length > 0 ? JSON.parse(response.data) : response.data;
-    } catch (e) {
-      throw new Error(`Failed to parse response: ${response.data}`);
-    }
-
-    if (response.response.statusCode === 500) {
-      // Service returned error, decode the error code
-      if ('Code' in responseData)
-        throw new ApiError(responseData.Code, responseData.Details);
-    }
-
-    return {
-      data: responseData,
-      response: response.response,
-    };
   }
 
-  protected async put<T>(
-    path: string,
-    data?: string | object,
-    options?: http.RequestOptions,
-  ): Promise<Response<T>> {
-    const headers: Record<string, string> = {
-      'Content-Type':
-        typeof data === 'object'
-          ? 'application/json'
-          : 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-      'User-Agent': this.getUserAgent(),
-    };
-
-    if (this.bearerToken !== undefined)
-      headers.Authorization = `Bearer ${this.bearerToken}`;
-
-    const response = await requestWithBackoff(
-      path,
-      {
-        method: 'PUT',
-        headers,
-        ...options,
-      },
-      typeof data === 'object' ? JSON.stringify(data) : data,
-    );
-
-    let responseData;
-    try {
-      responseData =
-        response.data.length > 0 ? JSON.parse(response.data) : response.data;
-    } catch (e) {
-      throw new Error(`Failed to parse response: ${response.data}`);
-    }
-
-    if (response.response.statusCode === 500) {
-      // Service returned error, decode the error code
-      if ('Code' in responseData)
-        throw new ApiError(responseData.Code, responseData.Details);
-    }
-
-    return {
-      data: responseData,
-      response: response.response,
-    };
+  /**
+   * Pick the rate limiter a request counts against.
+   */
+  private limiterFor(path: string): RateLimiter {
+    if (path.startsWith('/oauth/token')) return tokenEndpointLimiter();
+    return apiLimiterFor(this.account);
   }
 
-  public async authenticate(
-    username: string,
-    password: string,
-  ): Promise<number> {
+  public async authenticate(username: string, password: string): Promise<number> {
     const { data, response } = await this.post<TokenResponse>(
       '/oauth/token',
       querystring.stringify({
@@ -344,80 +368,67 @@ export class ZaptecApi {
 
     if (response.statusCode === 200) {
       if (data.token_type.toLowerCase() !== 'bearer') {
-        throw new Error(
-          `Invalid token type received ${data.token_type}, expected Bearer`,
-        );
+        throw new Error(`Invalid token type received ${data.token_type}, expected Bearer`);
       }
 
       this.bearerToken = data.access_token;
+      this.tokenExpiresAt = Date.now() + data.expires_in * 1000;
+      this.account = username;
       return data.expires_in;
     }
 
     if (response.statusCode === 400) {
-      throw new Error(`Username or password is invalid`);
+      throw new InvalidCredentialsError();
     } else {
-      throw new Error(
-        `Unexpected authentication response of ${response.statusCode}`,
-      );
+      throw new Error(`Unexpected authentication response of ${response.statusCode}`);
     }
   }
 
   // -------------------------- //
-  //  Charge History
+  //  Archived sessions
   // -------------------------- //
 
-  public async getChargeHistory(params: {
+  /**
+   * Fetch every completed session in a time range, following the page cursor.
+   *
+   * `From` and `To` bound the session end time (`To` exclusive). Exactly one
+   * of `InstallationId`, `ChargerId` or `AuthorizedUserId` is required, and
+   * the first two require the owner role.
+   */
+  public async getArchivedSessions(params: {
+    From: string;
+    To: string;
     InstallationId?: string;
-    UserId?: string;
     ChargerId?: string;
-    From?: string;
-    To?: string;
-    GroupBy?: 0 | 1 | 2;
-    DetailLevel?: 0 | 1;
-    SortProperty?: string;
-    SortDescending?: boolean;
+    AuthorizedUserId?: string;
     PageSize?: number;
-    PageIndex?: number;
-    IncludeDisabled?: boolean;
-    Exclude?: string[];
-  }): Promise<SessionListModel[]> {
-    let allData: SessionListModel[] = [];
-    let currentPage = 0;
-    const pageSize = params.PageSize || 50;
-    let totalPages = 1;
+  }): Promise<ArchivedSession[]> {
+    const sessions: ArchivedSession[] = [];
+    let cursor: string | undefined;
 
-    while (currentPage < totalPages) {
-      const { data, response } = await this.get<PagedData<SessionListModel>>(
-        `/api/chargehistory?${querystring.stringify({
+    do {
+      const { data, response } = await this.get<ArchivedSessionsPage>(
+        `/api/sessions/archived?${querystring.stringify({
+          PageSize: 200,
           ...params,
-          PageSize: pageSize,
-          PageIndex: currentPage,
+          ...(cursor ? { Cursor: cursor } : {}),
         })}`,
         {},
       );
 
-      if (response.statusCode !== 200) {
-        throw new Error(
-          `Unexpected response statusCode ${response.statusCode}`,
-        );
+      if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+
+      const page = data.sessions ?? [];
+      if (!Array.isArray(page)) {
+        throw new Error(`Expected sessions to be an array, but got ${typeof page}`);
       }
 
-      const pageData = data.Data ?? [];
-      if (!Array.isArray(pageData)) {
-        throw new Error(
-          `Expected Data to be an array, but got ${typeof pageData}`,
-        );
-      }
+      sessions.push(...page);
 
-      allData = allData.concat(pageData);
+      cursor = data.hasMore ? (data.cursor ?? undefined) : undefined;
+    } while (cursor);
 
-      totalPages = data.Pages ?? 0;
-      if (currentPage >= totalPages - 1) break;
-
-      currentPage += 1;
-    }
-
-    return allData;
+    return sessions;
   }
 
   // -------------------------- //
@@ -442,116 +453,47 @@ export class ZaptecApi {
       {},
     );
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
-  }
-
-  /**
-   * Get chargers filtered by model name based on deviceId prefix
-   * @param modelName Model name to filter by (e.g., 'Pro', 'Go')
-   * @param params Standard charger search parameters
-   * @returns Filtered list of chargers matching the model
-   */
-  public async getChargersByModel(
-    modelName: string,
-    params: {
-      Roles?: UserRole;
-      DeviceType?: DeviceType;
-      InstallationType?: InstallationType;
-      NameFilter?: string;
-      ReturnIdNameOnly?: boolean;
-      SortProperty?: string;
-      SortDescending?: boolean;
-      PageSize?: number;
-      PageIndex?: number;
-      IncludeDisabled?: boolean;
-      Exclude?: string[];
-    } = {}
-  ) {
-    // Define the mapping of model names to deviceId prefixes
-    const prefixes = MODEL_PREFIX_MAP[modelName];
-    if (!prefixes) {
-      throw new Error(`Unknown model name: ${modelName}`);
-    }
-
-    // Get all chargers first
-    const result = await this.getChargers(params);
-    
-    // Filter by deviceId prefix
-    if (result.Data) {
-      result.Data = result.Data.filter(charger => {
-        if (!charger.DeviceId || charger.DeviceId.length < 3) return false;
-        const prefix = charger.DeviceId.substring(0, 3);
-        return prefixes.includes(prefix);
-      });
-      
-      // Note: We don't update the Pages count as it's not part of our concern here
-      // and this is client-side filtering only
-    }
-
-    return result;
   }
 
   public async getCharger(id: string) {
-    const { data, response } = await this.get<ZapChargerViewModel>(
-      `/api/chargers/${id}`,
-      {},
-    );
+    const { data, response } = await this.get<ZapChargerViewModel>(`/api/chargers/${id}`, {});
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
 
-  public async updateCharger(
-    id: string,
-    properties: ChargerExternalUpdateModel,
-  ): Promise<void> {
-    const { response } = await this.post(
-      `/api/chargers/${id}/update`,
-      properties,
-    );
+  public async updateCharger(id: string, properties: ChargerExternalUpdateModel): Promise<void> {
+    const { response } = await this.post(`/api/chargers/${id}/update`, properties);
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   public async getChargerState(id: string) {
-    const { data, response } = await this.get<ChargerStateModel[]>(
-      `/api/chargers/${id}/state`,
-      {},
-    );
+    const { data, response } = await this.get<ChargerStateModel[]>(`/api/chargers/${id}/state`, {});
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
 
   public async sendCommand(chargerId: string, command: Command): Promise<void> {
-    const { response } = await this.post(
-      `/api/chargers/${chargerId}/sendCommand/${command}`,
-    );
+    const { response } = await this.post(`/api/chargers/${chargerId}/sendCommand/${command}`);
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   public async lockCharger(chargerId: string, lock: boolean): Promise<void> {
-    const { data, response } = await this.post<TokenResponse>(
-      `/api/chargers/${chargerId}/localSettings`,
-      {
-        Cable: {
-          PermanentLock: lock,
-        },
+    const { response } = await this.post<TokenResponse>(`/api/chargers/${chargerId}/localSettings`, {
+      Cable: {
+        PermanentLock: lock,
       },
-    );
+    });
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   // -------------------------- //
@@ -576,20 +518,15 @@ export class ZaptecApi {
       {},
     );
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
 
   public async getInstallation(id: string) {
-    const { data, response } = await this.get<InstallationModel>(
-      `/api/installation/${id}`,
-      {},
-    );
+    const { data, response } = await this.get<InstallationModel>(`/api/installation/${id}`, {});
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
@@ -600,89 +537,66 @@ export class ZaptecApi {
       {},
     );
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
 
-  public async updateInstallation(
-    id: string,
-    properties: InstallationExternalUpdateModel,
-  ): Promise<void> {
-    const { response } = await this.post(
-      `/api/installation/${id}/update`,
-      properties,
-    );
+  public async updateInstallation(id: string, properties: InstallationExternalUpdateModel): Promise<void> {
+    const { response } = await this.post(`/api/installation/${id}/update`, properties);
 
     if (response.statusCode === 403) {
       throw new Error(this.homey.__('errors.missing_auth_permissions'));
     }
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   /**
    * Update installation properties
-   * 
+   *
    * @param id Installation ID
    * @param properties Properties to update
    * @returns Promise resolving when successful
    */
   public async updateInstallationProperties(
     id: string,
-    properties: { EnabledFeatures?: Feature, IsRequiredAuthentication?: boolean },
+    properties: { EnabledFeatures?: Feature; IsRequiredAuthentication?: boolean },
   ): Promise<void> {
-    const { response } = await this.put(
-      `/api/installation/${id}`,
-      properties,
-    );
+    const { response } = await this.put(`/api/installation/${id}`, properties);
 
     if (response.statusCode === 403) {
       throw new Error(this.homey.__('errors.missing_auth_permissions'));
     }
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   /**
    * Update authentication requirements for an installation
-   * 
+   *
    * @param id Installation ID
    * @param requireAuthentication Whether authentication is required
    * @returns Promise resolving when successful
    */
-  public async updateInstallationAuthenticationRequirement(
-    id: string,
-    requireAuthentication: boolean,
-  ): Promise<void> {
+  public async updateInstallationAuthenticationRequirement(id: string, requireAuthentication: boolean): Promise<void> {
     // This endpoint requires a direct PUT to the installation with both Id and IsRequiredAuthentication
-    const { response } = await this.put(
-      `/api/installation/${id}`,
-      {
-        Id: id,
-        IsRequiredAuthentication: requireAuthentication
-      }
-    );
+    const { response } = await this.put(`/api/installation/${id}`, {
+      Id: id,
+      IsRequiredAuthentication: requireAuthentication,
+    });
 
     if (response.statusCode === 403) {
       throw new Error(this.homey.__('errors.missing_auth_permissions'));
     }
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   public async getInstallationHierarchy(id: string) {
-    const { data, response } = await this.get<InstallationTreeModel>(
-      `/api/installation/${id}/hierarchy`,
-      {},
-    );
+    const { data, response } = await this.get<InstallationTreeModel>(`/api/installation/${id}/hierarchy`, {});
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
@@ -692,28 +606,17 @@ export class ZaptecApi {
   // -------------------------- //
 
   public async getSession(id: string) {
-    const { data, response } = await this.get<SessionEndData>(
-      `/api/session/${id}`,
-      {},
-    );
+    const { data, response } = await this.get<SessionEndData>(`/api/session/${id}`, {});
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
 
-  public async updateSessionPriority(
-    id: string,
-    properties: ChargePriority,
-  ): Promise<void> {
-    const { response } = await this.post(
-      `/api/session/${id}/priority`,
-      properties,
-    );
+  public async updateSessionPriority(id: string, properties: ChargePriority): Promise<void> {
+    const { response } = await this.post(`/api/session/${id}/priority`, properties);
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
   }
 
   // -------------------------- //
@@ -726,8 +629,7 @@ export class ZaptecApi {
       {},
     );
 
-    if (response.statusCode !== 200)
-      throw new Error(`Unexpected response statusCode ${response.statusCode}`);
+    if (response.statusCode !== 200) throw new Error(`Unexpected response statusCode ${response.statusCode}`);
 
     return data;
   }
@@ -739,4 +641,35 @@ export class ZaptecApi {
   private getUserAgent(): string {
     return `AthomHomey/com.zaptec/${this.version} (https://github.com/PatrickE94/com.zaptec)`;
   }
+}
+
+/**
+ * Keep the chargers of a model, recognised by their deviceId prefix
+ * @param chargers Chargers to filter
+ * @param modelName Model name to filter by (e.g., 'Pro', 'Go')
+ */
+export function chargersOfModel(chargers: ChargerListModel[], modelName: string) {
+  const prefixes = MODEL_PREFIX_MAP[modelName];
+  if (!prefixes) {
+    throw new Error(`Unknown model name: ${modelName}`);
+  }
+
+  return chargers.filter((charger) => {
+    if (!charger.DeviceId || charger.DeviceId.length < 3) return false;
+    return prefixes.includes(charger.DeviceId.substring(0, 3));
+  });
+}
+
+/**
+ * Describe a charger list for the log, to see why pairing finds no devices.
+ * Only the deviceId prefix is included, it is what models are matched on.
+ */
+export function describeChargers(chargers: PagedData<ChargerListModel>) {
+  const list = chargers.Data ?? [];
+  const lines = list.map(
+    (c) =>
+      `- prefix=${c.DeviceId?.substring(0, 3) ?? 'none'} DeviceType=${c.DeviceType} `
+      + `Active=${c.Active} Roles=${c.CurrentUserRoles}`,
+  );
+  return [`Got ${list.length} chargers over ${chargers.Pages} pages`, ...lines].join('\n');
 }

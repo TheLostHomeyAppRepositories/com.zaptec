@@ -1,12 +1,9 @@
 import Homey from 'homey';
-import {
-  ChargerOperationMode,
-  chargerOperationModeStr,
-  ZaptecApi,
-} from '../../lib/zaptec';
+import { ZaptecApi, chargersOfModel, describeChargers } from '../../lib/zaptec';
 import type { GoCharger } from './device';
 import { Feature } from '../../lib/zaptec/enums';
 import PairSession = require('homey/lib/PairSession');
+import type { ZaptecApp } from '../../app';
 
 interface InstallationCurrentControlArgs {
   current1: number;
@@ -29,92 +26,60 @@ class GoDriver extends Homey.Driver {
 
     this.homey.flow
       .getActionCard('installation_current_control')
-      .registerRunListener(
-        async ({
-          current1,
-          current2,
-          current3,
-          device,
-        }: InstallationCurrentControlArgs) => {
-          this.log(
-            `[${device.getName()}] Action 'installation_current_control' triggered`,
-          );
-          this.log(
-            `[${device.getName()}] - current: '${current1}/${current2}/${current3}' amps`,
-          );          
-          if( !device.hasCapability('available_installation_current'))
-            throw new Error(this.homey.__('errors.missing_installation_access'));
+      .registerRunListener(async ({ current1, current2, current3, device }: InstallationCurrentControlArgs) => {
+        this.log(`[${device.getName()}] Action 'installation_current_control' triggered`);
+        this.log(`[${device.getName()}] - current: '${current1}/${current2}/${current3}' amps`);
 
-          return device.setInstallationAvailableCurrent(
-            current1,
-            current2,
-            current3,
-          );
-        },
-      );
+        return device.setInstallationAvailableCurrent(current1, current2, current3);
+      });
 
     this.homey.flow
       .getConditionCard('is_charging')
-      .registerRunListener(async ({ device }) =>
-        device.getCapabilityValue('charging_button'),
-      );
+      .registerRunListener(async ({ device }) => device.getCapabilityValue('evcharger_charging'));
 
     this.homey.flow
       .getConditionCard('is_connected')
-      .registerRunListener(
-        async ({ device }) =>
-          !!device.getCapabilityValue('alarm_generic.car_connected'),
-      );
+      .registerRunListener(async ({ device }) => !!device.getCapabilityValue('alarm_generic.car_connected'));
 
     this.homey.flow
       .getConditionCard('charging_is_finished')
       .registerRunListener(
-        async ({ device }) =>
-          device.getCapabilityValue('charge_mode') ===
-          chargerOperationModeStr(ChargerOperationMode.Connected_Finishing),
+        async ({ device }) => device.getCapabilityValue('evcharger_charging_state') === 'plugged_in_paused',
       );
 
     this.homey.flow
       .getConditionCard('authentication_required')
-      .registerRunListener(async ({ device }) =>
-        device.getSetting('requireAuthentication'),
-      );
+      .registerRunListener(async ({ device }) => device.getSetting('requireAuthentication'));
 
-    this.homey.flow
-      .getActionCard('start_charging')
-      .registerRunListener(async ({ device }) => device.startCharging());
+    this.homey.flow.getActionCard('start_charging').registerRunListener(async ({ device }) => device.startCharging());
 
-    this.homey.flow
-      .getActionCard('stop_charging')
-      .registerRunListener(async ({ device }) => device.stopCharging());
+    this.homey.flow.getActionCard('stop_charging').registerRunListener(async ({ device }) => device.stopCharging());
 
     this.homey.flow
       .getActionCard('go_cable_permanent_lock')
       .registerRunListener(async ({ device }) =>
-        device
-          .lockCable(true)
-          .then(() => device.setCapabilityValue('cable_permanent_lock', true)),
+        device.lockCable(true).then(() => device.setCapabilityValue('cable_permanent_lock', true)),
       );
 
     this.homey.flow
       .getActionCard('go_cable_permanent_open')
       .registerRunListener(async ({ device }) =>
-        device
-          .lockCable(false)
-          .then(() => device.setCapabilityValue('cable_permanent_lock', false)),
+        device.lockCable(false).then(() => device.setCapabilityValue('cable_permanent_lock', false)),
       );
 
-      this.homey.flow
+    this.homey.flow
       .getActionCard('go_reboot_charger')
       .registerRunListener(async ({ device }) => device.rebootCharger());
 
     this.homey.flow
       .getActionCard('set_authentication_requirement')
-      .registerRunListener(this.onSetAuthenticationRequirement.bind(this));
+      .registerRunListener(async ({ device, require }) =>
+        device.setInstallationAuthenticationRequirement(require === 'true'),
+      );
 
     this.homey.flow
       .getActionCard('set_charging_mode')
-      .registerRunListener(this.onSetChargingMode.bind(this));
+      .registerRunListener(async ({ device, mode }) => device.setInstallationChargingMode(Number(mode) as Feature));
   }
 
   async onPair(session: any) {
@@ -124,13 +89,13 @@ class GoDriver extends Homey.Driver {
     let api: ZaptecApi;
 
     session.setHandler('login', async (data: { username: string; password: string }) => {
-      username = data.username.trim();;
+      username = data.username.trim();
       password = data.password.trim();
       if (!username || username.length === 0) {
-          throw new Error(this.homey.__('errors.username_missing'));
+        throw new Error(this.homey.__('errors.username_missing'));
       }
       if (!password || password.length === 0) {
-          throw new Error(this.homey.__('errors.password_missing'));
+        throw new Error(this.homey.__('errors.password_missing'));
       }
 
       try {
@@ -145,25 +110,25 @@ class GoDriver extends Homey.Driver {
     });
 
     session.setHandler('list_devices', async () => {
-      const chargers = await api.getChargersByModel('Go');
+      const chargers = await api.getChargers({});
+      this.log(describeChargers(chargers));
+      const matching = chargersOfModel(chargers.Data ?? [], 'Go');
 
-      return (
-        chargers.Data?.map((charger) => ({
-          name: `${charger.Name}`,
-          data: {
-            id: charger.Id,
-            installationId: charger.InstallationId,
-          },
-          settings: {
-            username,
-            password,
-            deviceid: charger.DeviceId,
-          },
-        })) || []
-      );
+      return matching.map((charger) => ({
+        name: `${charger.Name}`,
+        data: {
+          id: charger.Id,
+          installationId: charger.InstallationId,
+        },
+        settings: {
+          username,
+          // Moved to the account store by the device when it starts
+          password,
+          deviceid: charger.DeviceId,
+        },
+      }));
     });
   }
-
 
   async onRepair(session: PairSession, device: GoCharger) {
     this.log('GoDriver is repairing');
@@ -179,48 +144,21 @@ class GoDriver extends Homey.Driver {
         // Validate credentials by attempting authentication
         const validationApi = new ZaptecApi(appVersion, this.homey);
         await validationApi.authenticate(username, password);
-        
-        // Credentials are valid, update device settings
-        await device.setSettings({
-          username,
-          password,
-        });
-        
-        // Re-authenticate the device's API instance with new credentials
-        // since onSettings won't be called (username/password not in driver.settings.compose.json)
-        if (device) {
-          await device.reAuthenticate(username, password);
-        }
-        
+
+        // Credentials are valid, store them for the account and move the
+        // device over to it
+        const previousUsername = device.getSetting('username');
+        (this.homey.app as ZaptecApp).setAccount(username, password);
+        await device.setSettings({ username });
+        await device.reAuthenticate();
+        (this.homey.app as ZaptecApp).releaseAccount(previousUsername);
+
         return true;
       } catch (_error) {
         this.log("Failed to authenticate with Zaptec's API. Error:", _error);
         return false;
       }
     });
-  }
-
-  /**
-   * Handle setting authentication requirement
-   */
-  private async onSetAuthenticationRequirement(
-    { device, require }: { device: GoCharger; require: string },
-  ) {
-    const requireAuth = require === 'true';
-    if( !device.hasCapability('available_installation_current'))
-      throw new Error(this.homey.__('errors.missing_installation_access'));
-    return device.setInstallationAuthenticationRequirement(requireAuth);
-  }
-
-  /**
-   * Handle setting charging mode
-   */
-  private async onSetChargingMode(
-    { device, mode }: { device: GoCharger; mode: string },
-  ) {
-    if( !device.hasCapability('available_installation_current'))
-      throw new Error(this.homey.__('errors.missing_installation_access'));
-    return device.setInstallationChargingMode(Number(mode) as Feature);
   }
 }
 
